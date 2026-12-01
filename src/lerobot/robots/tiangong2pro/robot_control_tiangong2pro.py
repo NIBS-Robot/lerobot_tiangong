@@ -56,6 +56,11 @@ class Tiangong2ProRobotController(Node):
         'left': ([0.055, 0.424, 0.155], [-0.085, -0.581, -0.294, 0.754]),
         'right': ([0.135, -0.314, 0.068], [0.112, -0.564, 0.276, 0.770]),
     }
+    # Robot-measured safe waypoint used before moving back to INITIAL_JOINTS.
+    SAFE_INTERMEDIATE_JOINTS = {  # rad
+        'left': [1.0738111, 0.6734414, 0.5410876, -1.9732027, 0.5927157, -0.2242327, -0.5412369],
+        'right': [-0.2140622, -0.6626563, 0.0590343, -1.5993905, -0.7967591, -0.0944648, 0.1223140],
+    }
     # Joint command topic of the forward position controller (the name is fixed
     # by task.info's follow_topic_name).
     ARM_CMD_TOPIC = "/tiangong2pro_arm_forward_position_controller/commands"
@@ -86,8 +91,8 @@ class Tiangong2ProRobotController(Node):
     RESET_POSE_TIMEOUT = 1.0  # s
     RESET_CARTESIAN_DURATION = 3.0  # s, minimum-jerk Cartesian trajectory
 
-    RESET_DURATION = 2.0  # s, joint-space interpolation after reaching the target pose
-    RESET_PUB_PERIOD = 0.01  # s, 100 Hz Cartesian/joint streaming and pose polling
+    RESET_DURATION = 2.0  # s, per-stage joint-space interpolation
+    RESET_PUB_PERIOD = 0.01  # s, 100 Hz joint-command streaming
 
     DEBUG = False
 
@@ -506,9 +511,8 @@ class Tiangong2ProRobotController(Node):
     def reset(self) -> None:
         """Return both arms to the initial pose (long-press B).
 
-        A minimum-jerk Cartesian trajectory from the current TCP poses to
-        INITIAL_TCP_POSE is streamed to the MPC. Only after both arms reach the
-        target are the joints interpolated to INITIAL_JOINTS.
+        Open both grippers, then interpolate the joints to
+        SAFE_INTERMEDIATE_JOINTS before moving to INITIAL_JOINTS.
         """
         # Interpolating from the all-zero defaults would command a large jump.
         if not self._joint_states_received:
@@ -516,89 +520,50 @@ class Tiangong2ProRobotController(Node):
                 "[tiangong2pro_robot_controller]: no /joint_states received yet, refusing to reset."
             )
 
-        # target_poses = {
-        #     side: np.array(position + orientation, dtype=float)
-        #     for side, (position, orientation) in self.INITIAL_TCP_POSE.items()
-        # }
-        # try:
-        #     start_poses = dict(zip(('left', 'right'), self.get_arm_ee_pose(), strict=True))
-        # except Exception as e:
-        #     raise RuntimeError(
-        #         "[tiangong2pro_robot_controller]: failed to read the current TCP poses, "
-        #         "refusing to reset."
-        #     ) from e
-
-        # start_rotations = {
-        #     side: Rotation.from_quat(pose[3:]) for side, pose in start_poses.items()
-        # }
-        # rotation_deltas = {
-        #     side: (
-        #         Rotation.from_quat(target_poses[side][3:]) * start_rotations[side].inv()
-        #     ).as_rotvec()
-        #     for side in start_poses
-        # }
-        # trajectory_start = time.perf_counter()
-        # while True:
-        #     ratio = min(
-        #         (time.perf_counter() - trajectory_start) / self.RESET_CARTESIAN_DURATION,
-        #         1.0,
-        #     )
-        #     # Quintic time scaling gives zero velocity and acceleration at both ends.
-        #     blend = ratio**3 * (10.0 - 15.0 * ratio + 6.0 * ratio**2)
-        #     waypoints = {}
-        #     for side, start_pose in start_poses.items():
-        #         rotation = Rotation.from_rotvec(blend * rotation_deltas[side]) * start_rotations[side]
-        #         waypoints[side] = np.concatenate(
-        #             ((1.0 - blend) * start_pose[:3] + blend * target_poses[side][:3], rotation.as_quat())
-        #         )
-        #     self.step_policy(waypoints['left'], waypoints['right'])
-        #     if ratio >= 1.0:
-        #         break
-        #     time.sleep(self.RESET_PUB_PERIOD)
-        # print("[tiangong2pro_robot_controller]: reset Cartesian trajectory sent ...")
-
-        # deadline = time.perf_counter() + self.RESET_POSE_TIMEOUT
-        # while True:
-        #     try:
-        #         current_poses = dict(zip(('left', 'right'), self.get_arm_ee_pose(), strict=True))
-        #         position_errors = []
-        #         rotation_errors = []
-        #         for side, current_pose in current_poses.items():
-        #             target_pose = target_poses[side]
-        #             position_errors.append(np.linalg.norm(current_pose[:3] - target_pose[:3]))
-        #             rotation_error = (
-        #                 Rotation.from_quat(target_pose[3:])
-        #                 * Rotation.from_quat(current_pose[3:]).inv()
-        #             )
-        #             rotation_errors.append(np.linalg.norm(rotation_error.as_rotvec()))
-        #         if (
-        #             max(position_errors) <= self.RESET_POSE_TOLERANCE
-        #             and max(rotation_errors) <= self.RESET_ROTATION_TOLERANCE
-        #         ):
-        #             break
-        #     except Exception:
-        #         pass
-
-        #     if time.perf_counter() >= deadline:
-        #         raise RuntimeError(
-        #             "[tiangong2pro_robot_controller]: timed out waiting for the reset pose; "
-        #             "joint reset was not started."
-        #         )
-        #     time.sleep(self.RESET_PUB_PERIOD)
+        gripper_cmd = Float64()
+        gripper_cmd.data = 1.0
+        gripper_publishers = [
+            publisher
+            for side in ('left', 'right')
+            if (publisher := self.pub_dict.get(f'{side}_gripper')) is not None
+        ]
+        if gripper_publishers:
+            for _ in range(10):
+                for publisher in gripper_publishers:
+                    publisher.publish(gripper_cmd)
+                time.sleep(self.RESET_PUB_PERIOD)
+        for side in ('left', 'right'):
+            self.gripper_state[side]['cmd'] = 1.0
+            self.gripper_state[side]['filtered'] = 1.0
+        print("[tiangong2pro_robot_controller]: grippers opened before reset ...")
 
         # print("[tiangong2pro_robot_controller]: reset pose reached, adjusting joints ...")
         start = np.array([self.joint_positions[side] for side in ('left', 'right')], dtype=float)
+        intermediate = np.array(
+            [self.SAFE_INTERMEDIATE_JOINTS[side] for side in ('left', 'right')], dtype=float
+        )
         target = np.array([self.INITIAL_JOINTS[side] for side in ('left', 'right')], dtype=float)
+        if intermediate.shape != target.shape or not np.isfinite(intermediate).all():
+            raise ValueError(
+                "[tiangong2pro_robot_controller]: SAFE_INTERMEDIATE_JOINTS must contain "
+                "finite angles for all 14 arm joints."
+            )
 
         cmd = Float64MultiArray()
-        t0 = time.perf_counter()
-        while True:
-            ratio = min((time.perf_counter() - t0) / self.RESET_DURATION, 1.0)
-            cmd.data = ((1.0 - ratio) * start + ratio * target).ravel().tolist()
-            self.pub_dict['arm_cmd'].publish(cmd)
-            if ratio >= 1.0:
-                break
-            time.sleep(self.RESET_PUB_PERIOD)
+        stages = (
+            (start, intermediate, "safe intermediate joint pose"),
+            (intermediate, target, "initial joint pose"),
+        )
+        for stage_start, stage_target, stage_name in stages:
+            print(f"[tiangong2pro_robot_controller]: moving to {stage_name} ...")
+            t0 = time.perf_counter()
+            while True:
+                ratio = min((time.perf_counter() - t0) / self.RESET_DURATION, 1.0)
+                cmd.data = ((1.0 - ratio) * stage_start + ratio * stage_target).ravel().tolist()
+                self.pub_dict['arm_cmd'].publish(cmd)
+                if ratio >= 1.0:
+                    break
+                time.sleep(self.RESET_PUB_PERIOD)
 
         # cmd.data = target.ravel().tolist()
         # self.pub_dict['arm_cmd'].publish(cmd)
